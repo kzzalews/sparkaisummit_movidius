@@ -90,12 +90,15 @@ jobs:
           read_labels
           has_label() { grep -Fxq "$1" <<< "$labels"; }
           refresh_labels() { read_labels; }
+          # Post-write cache refreshes are best-effort: a failed read must not
+          # undo a successful write. Checks that decide whether to clear a
+          # lease or lock keep using the strict refresh_labels.
           add_label() {
             local attempt err
             for attempt in 1 2 3; do
               if err="$(gh api --method POST "repos/$REPO/issues/$PR/labels" \
                 -f "labels[]=$1" 2>&1 >/dev/null)"; then
-                refresh_labels
+                refresh_labels || true
                 return 0
               fi
               sleep 2
@@ -108,11 +111,11 @@ jobs:
               local attempt err
               for attempt in 1 2 3; do
                 if err="$(gh api --method DELETE "repos/$REPO/issues/$PR/labels/$1" 2>&1 >/dev/null)"; then
-                  refresh_labels
+                  refresh_labels || true
                   return 0
                 fi
                 case "$err" in
-                  *"HTTP 404"*|*"Not Found"*) refresh_labels; return 0 ;;
+                  *"HTTP 404"*|*"Not Found"*) refresh_labels || true; return 0 ;;
                 esac
                 sleep 2
               done
