@@ -55,15 +55,22 @@ jobs:
           #   paseo-review          request queued for Paseo
           #   paseo-review-running  a review lease is held by an agent
           #   paseo-review-pending  a newer request arrived while running
+          # Reads and writes retry transient API failures: losing the only
+          # label_added signal must not depend on a single request succeeding.
           ensure_label() {
-            local name="$1" color="$2" description="$3" err
-            if ! err="$(gh label create "$name" --repo "$REPO" \
-              --color "$color" --description "$description" 2>&1 >/dev/null)"; then
+            local name="$1" color="$2" description="$3" attempt err
+            for attempt in 1 2 3; do
+              if err="$(gh label create "$name" --repo "$REPO" \
+                --color "$color" --description "$description" 2>&1 >/dev/null)"; then
+                return 0
+              fi
               case "$err" in
-                *"HTTP 422"*|*"already exists"*) ;;
-                *) printf '%s\n' "$err" >&2; return 1 ;;
+                *"HTTP 422"*|*"already exists"*) return 0 ;;
               esac
-            fi
+              sleep 2
+            done
+            printf '%s\n' "$err" >&2
+            return 1
           }
           ensure_label "$REVIEW_LABEL" 1D76DB "Request a Paseo Hub code review"
           ensure_label "$RUNNING_LABEL" 0E8A16 "Paseo review currently running"
@@ -84,30 +91,48 @@ jobs:
           has_label() { grep -Fxq "$1" <<< "$labels"; }
           refresh_labels() { read_labels; }
           add_label() {
-            gh api --method POST "repos/$REPO/issues/$PR/labels" \
-              -f "labels[]=$1" >/dev/null
-            refresh_labels
+            local attempt err
+            for attempt in 1 2 3; do
+              if err="$(gh api --method POST "repos/$REPO/issues/$PR/labels" \
+                -f "labels[]=$1" 2>&1 >/dev/null)"; then
+                refresh_labels
+                return 0
+              fi
+              sleep 2
+            done
+            printf '%s\n' "$err" >&2
+            return 1
           }
           remove_label() {
             if has_label "$1"; then
-              local err
-              if ! err="$(gh api --method DELETE "repos/$REPO/issues/$PR/labels/$1" 2>&1 >/dev/null)"; then
+              local attempt err
+              for attempt in 1 2 3; do
+                if err="$(gh api --method DELETE "repos/$REPO/issues/$PR/labels/$1" 2>&1 >/dev/null)"; then
+                  refresh_labels
+                  return 0
+                fi
                 case "$err" in
-                  *"HTTP 404"*|*"Not Found"*) ;;
-                  *) printf '%s\n' "$err" >&2; return 1 ;;
+                  *"HTTP 404"*|*"Not Found"*) refresh_labels; return 0 ;;
                 esac
-              fi
-              refresh_labels
+                sleep 2
+              done
+              printf '%s\n' "$err" >&2
+              return 1
             fi
           }
           delete_lock() {
-            local err
-            if ! err="$(gh api --method DELETE "repos/$REPO/labels/$LOCK_LABEL" 2>&1 >/dev/null)"; then
+            local attempt err
+            for attempt in 1 2 3; do
+              if err="$(gh api --method DELETE "repos/$REPO/labels/$LOCK_LABEL" 2>&1 >/dev/null)"; then
+                return 0
+              fi
               case "$err" in
-                *"HTTP 404"*|*"Not Found"*) ;;
-                *) printf '%s\n' "$err" >&2; return 1 ;;
+                *"HTTP 404"*|*"Not Found"*) return 0 ;;
               esac
-            fi
+              sleep 2
+            done
+            printf '%s\n' "$err" >&2
+            return 1
           }
 
           queue_pending() {
