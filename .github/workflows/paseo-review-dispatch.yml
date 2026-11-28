@@ -76,10 +76,13 @@ jobs:
           ensure_label "$RUNNING_LABEL" 0E8A16 "Paseo review currently running"
           ensure_label "$PENDING_LABEL" FBCA04 "Paseo review queued behind a running review"
 
+          # Keep the last good cache on failure: a best-effort refresh must
+          # not make a later re-add a silent no-op.
           read_labels() {
-            local attempt
+            local attempt fresh
             for attempt in 1 2 3; do
-              if labels="$(gh api "repos/$REPO/issues/$PR/labels" --jq '.[].name' 2>/dev/null)"; then
+              if fresh="$(gh api "repos/$REPO/issues/$PR/labels" --jq '.[].name' 2>/dev/null)"; then
+                labels="$fresh"
                 return 0
               fi
               sleep 2
@@ -199,7 +202,9 @@ jobs:
               fi
               echo "clearing orphaned review lock"
               delete_lock
-              refresh_labels
+              # The pre-delete check already confirmed no running lease; a
+              # failed post-delete read must not drop this dispatch.
+              refresh_labels || true
               if has_label "$RUNNING_LABEL"; then
                 queue_pending
               fi
