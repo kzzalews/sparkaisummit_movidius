@@ -12,6 +12,7 @@ concurrency:
 
 permissions:
   issues: write
+  pull-requests: write
 
 jobs:
   request-review:
@@ -86,7 +87,9 @@ jobs:
 
           if has_label "$RUNNING_LABEL"; then
             if ! timeline="$(
-              gh api --paginate "repos/$REPO/issues/$PR/timeline" 2>/dev/null
+              gh api --paginate "repos/$REPO/issues/$PR/timeline" \
+                --jq '.[] | select(.event == "labeled" and .label.name == "paseo-review-running") | .created_at' \
+                2>/dev/null
             )"; then
               echo "cannot inspect the review lease; preserving it and queuing"
               queue_pending
@@ -106,6 +109,16 @@ jobs:
 
             echo "clearing stale review lease"
             remove_label "$RUNNING_LABEL"
+            delete_lock
+          elif gh api "repos/$REPO/labels/$LOCK_LABEL" >/dev/null 2>&1; then
+            # claim creates the atomic lock before adding the visible running
+            # label; wait out that window before clearing an orphaned lock.
+            sleep 10
+            refresh_labels
+            if has_label "$RUNNING_LABEL"; then
+              queue_pending
+            fi
+            echo "clearing orphaned review lock"
             delete_lock
           fi
 
