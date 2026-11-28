@@ -11,15 +11,14 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  contents: read
   issues: write
-  pull-requests: write
 
 jobs:
   request-review:
     if: >-
       github.repository_owner == 'kzzalews' &&
       github.event.repository.fork == false &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.draft == false &&
       contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
     runs-on: ubuntu-latest
@@ -77,33 +76,38 @@ jobs:
             fi
           }
 
-          if has_label "$RUNNING_LABEL"; then
-            running_at="$(
-              gh api --paginate "repos/$REPO/issues/$PR/timeline" \
-                --jq '.[] | select(.event == "labeled" and .label.name == "paseo-review-running") | .created_at' \
-                2>/dev/null | tail -1 || true
-            )"
-            stale=1
-            if [ -n "$running_at" ]; then
-              if running_ts="$(date -d "$running_at" +%s 2>/dev/null)"; then
-                if [ $(( $(date +%s) - running_ts )) -lt 2700 ]; then
-                  stale=0
-                fi
-              fi
+          queue_pending() {
+            if ! has_label "$PENDING_LABEL"; then
+              add_label "$PENDING_LABEL"
             fi
+            echo "review is running; queued $PENDING_LABEL"
+            exit 0
+          }
 
-            if [ "$stale" -eq 0 ]; then
-              if ! has_label "$PENDING_LABEL"; then
-                add_label "$PENDING_LABEL"
-              fi
-              echo "review is running; queued $PENDING_LABEL"
-              exit 0
+          if has_label "$RUNNING_LABEL"; then
+            if ! timeline="$(
+              gh api --paginate "repos/$REPO/issues/$PR/timeline" 2>/dev/null
+            )"; then
+              echo "cannot inspect the review lease; preserving it and queuing"
+              queue_pending
+            fi
+            running_at="$(printf '%s\n' "$timeline" | tail -1)"
+            if [ -z "$running_at" ]; then
+              echo "review lease has no timeline event; preserving it and queuing"
+              queue_pending
+            fi
+            if ! running_ts="$(date -d "$running_at" +%s 2>/dev/null)"; then
+              echo "cannot parse review lease time; preserving it and queuing"
+              queue_pending
+            fi
+            if [ $(( $(date +%s) - running_ts )) -lt 2700 ]; then
+              queue_pending
             fi
 
             echo "clearing stale review lease"
             remove_label "$RUNNING_LABEL"
+            delete_lock
           fi
-          delete_lock
 
           # Hub listens only for label_added. Remove/re-add the request so an
           # idle PR always emits exactly one dispatch signal.
