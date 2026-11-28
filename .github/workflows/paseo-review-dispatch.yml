@@ -11,6 +11,8 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
+  # Label and timeline endpoints on a pull request require pull-requests
+  # access even though their REST path is /issues; issues alone returns 403.
   issues: write
   pull-requests: write
 
@@ -67,7 +69,13 @@ jobs:
           }
           remove_label() {
             if has_label "$1"; then
-              gh api --method DELETE "repos/$REPO/issues/$PR/labels/$1" >/dev/null
+              local err
+              if ! err="$(gh api --method DELETE "repos/$REPO/issues/$PR/labels/$1" 2>&1 >/dev/null)"; then
+                case "$err" in
+                  *"HTTP 404"*|*"Not Found"*) ;;
+                  *) printf '%s\n' "$err" >&2; return 1 ;;
+                esac
+              fi
               refresh_labels
             fi
           }
@@ -110,16 +118,30 @@ jobs:
             echo "clearing stale review lease"
             remove_label "$RUNNING_LABEL"
             delete_lock
-          elif gh api "repos/$REPO/labels/$LOCK_LABEL" >/dev/null 2>&1; then
-            # claim creates the atomic lock before adding the visible running
-            # label; wait out that window before clearing an orphaned lock.
-            sleep 10
-            refresh_labels
-            if has_label "$RUNNING_LABEL"; then
-              queue_pending
+          else
+            lock_present=0
+            if ! lock_error="$(gh api "repos/$REPO/labels/$LOCK_LABEL" 2>&1 >/dev/null)"; then
+              case "$lock_error" in
+                *"HTTP 404"*|*"Not Found"*) ;;
+                *)
+                  echo "cannot inspect the review lock; preserving it and queuing"
+                  queue_pending
+                  ;;
+              esac
+            else
+              lock_present=1
             fi
-            echo "clearing orphaned review lock"
-            delete_lock
+            if [ "$lock_present" -eq 1 ]; then
+              # claim creates the atomic lock before adding the visible running
+              # label; wait out that window before clearing an orphaned lock.
+              sleep 10
+              refresh_labels
+              if has_label "$RUNNING_LABEL"; then
+                queue_pending
+              fi
+              echo "clearing orphaned review lock"
+              delete_lock
+            fi
           fi
 
           # Hub listens only for label_added. Remove/re-add the request so an
