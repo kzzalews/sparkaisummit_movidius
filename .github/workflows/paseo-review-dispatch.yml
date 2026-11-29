@@ -2,7 +2,8 @@ name: paseo-review-dispatch
 
 # The review logic lives in kzzalews/ci-workflows-pub. This repo keeps the
 # pull request trigger, per-PR concurrency, security guards and token scope;
-# the debounce and label lease protocol live in the shared workflow.
+# the debounce, label lease, retries and 5-minute job timeout live in the
+# shared workflow, which declares the same token permissions.
 on:
   pull_request:
     types: [opened, synchronize, ready_for_review]
@@ -10,6 +11,10 @@ on:
 concurrency:
   group: paseo-review-${{ github.event.pull_request.number }}
   cancel-in-progress: true
+
+permissions:
+  issues: write
+  pull-requests: write
 
 jobs:
   request-review:
