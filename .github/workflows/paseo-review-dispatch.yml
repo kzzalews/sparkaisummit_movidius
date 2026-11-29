@@ -1,0 +1,221 @@
+name: paseo-review-dispatch
+
+# Collapse a burst of PR events into one label event. Paseo Hub is configured
+# to review only `paseo-review` label additions, never raw PR events.
+on:
+  pull_request:
+    types: [opened, synchronize, ready_for_review]
+
+concurrency:
+  group: paseo-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  # Label and timeline endpoints on a pull request require pull-requests
+  # access even though their REST path is /issues; issues alone returns 403.
+  issues: write
+  pull-requests: write
+
+jobs:
+  request-review:
+    if: >-
+      github.repository_owner == 'kzzalews' &&
+      github.event.repository.fork == false &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.draft == false &&
+      contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      # Timing contract for the label lease protocol. LEASE_TTL_SECONDS must
+      # exceed the trigger's 30-minute max runtime so a live review is never
+      # mistaken for a stale one.
+      DEBOUNCE_SECONDS: "20"
+      LEASE_TTL_SECONDS: "2700"
+      CLAIM_GRACE_SECONDS: "30"
+    steps:
+      - name: Wait for a quiet period
+        # cancel-in-progress makes rapid pushes replace earlier runs; this
+        # delay leaves only the latest run alive before dispatching.
+        run: sleep "$DEBOUNCE_SECONDS"
+
+      - name: Coordinate review labels
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          REVIEW_LABEL: paseo-review
+          RUNNING_LABEL: paseo-review-running
+          PENDING_LABEL: paseo-review-pending
+          LOCK_LABEL: paseo-review-lock-${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+
+          # Labels are the coordination protocol between dispatches:
+          #   paseo-review          request queued for Paseo
+          #   paseo-review-running  a review lease is held by an agent
+          #   paseo-review-pending  a newer request arrived while running
+          # Reads and writes retry transient API failures: losing the only
+          # label_added signal must not depend on a single request succeeding.
+          ensure_label() {
+            local name="$1" color="$2" description="$3" attempt err
+            for attempt in 1 2 3; do
+              if err="$(gh label create "$name" --repo "$REPO" \
+                --color "$color" --description "$description" 2>&1 >/dev/null)"; then
+                return 0
+              fi
+              case "$err" in
+                *"HTTP 422"*|*"already exists"*) return 0 ;;
+              esac
+              sleep 2
+            done
+            printf '%s\n' "$err" >&2
+            return 1
+          }
+          ensure_label "$REVIEW_LABEL" 1D76DB "Request a Paseo Hub code review"
+          ensure_label "$RUNNING_LABEL" 0E8A16 "Paseo review currently running"
+          ensure_label "$PENDING_LABEL" FBCA04 "Paseo review queued behind a running review"
+
+          # Keep the last good cache on failure: a best-effort refresh must
+          # not make a later re-add a silent no-op.
+          read_labels() {
+            local attempt fresh
+            for attempt in 1 2 3; do
+              if fresh="$(gh api "repos/$REPO/issues/$PR/labels" --jq '.[].name' 2>/dev/null)"; then
+                labels="$fresh"
+                return 0
+              fi
+              sleep 2
+            done
+            echo "cannot read PR labels" >&2
+            return 1
+          }
+          read_labels
+          has_label() { grep -Fxq "$1" <<< "$labels"; }
+          refresh_labels() { read_labels; }
+          # Post-write cache refreshes are best-effort: a failed read must not
+          # undo a successful write. Checks that decide whether to clear a
+          # lease or lock keep using the strict refresh_labels.
+          add_label() {
+            local attempt err
+            for attempt in 1 2 3; do
+              if err="$(gh api --method POST "repos/$REPO/issues/$PR/labels" \
+                -f "labels[]=$1" 2>&1 >/dev/null)"; then
+                refresh_labels || true
+                return 0
+              fi
+              sleep 2
+            done
+            printf '%s\n' "$err" >&2
+            return 1
+          }
+          remove_label() {
+            if has_label "$1"; then
+              local attempt err
+              for attempt in 1 2 3; do
+                if err="$(gh api --method DELETE "repos/$REPO/issues/$PR/labels/$1" 2>&1 >/dev/null)"; then
+                  refresh_labels || true
+                  return 0
+                fi
+                case "$err" in
+                  *"HTTP 404"*|*"Not Found"*) refresh_labels || true; return 0 ;;
+                esac
+                sleep 2
+              done
+              printf '%s\n' "$err" >&2
+              return 1
+            fi
+          }
+          delete_lock() {
+            local attempt err
+            for attempt in 1 2 3; do
+              if err="$(gh api --method DELETE "repos/$REPO/labels/$LOCK_LABEL" 2>&1 >/dev/null)"; then
+                return 0
+              fi
+              case "$err" in
+                *"HTTP 404"*|*"Not Found"*) return 0 ;;
+              esac
+              sleep 2
+            done
+            printf '%s\n' "$err" >&2
+            return 1
+          }
+
+          queue_pending() {
+            if ! has_label "$PENDING_LABEL"; then
+              add_label "$PENDING_LABEL"
+            fi
+            echo "review is running; queued $PENDING_LABEL"
+            exit 0
+          }
+
+          if has_label "$RUNNING_LABEL"; then
+            if ! timeline="$(
+              gh api --paginate "repos/$REPO/issues/$PR/timeline" \
+                --jq '.[] | select(.event == "labeled" and .label.name == env.RUNNING_LABEL) | .created_at' \
+                2>/dev/null
+            )"; then
+              echo "cannot inspect the review lease; preserving it and queuing"
+              queue_pending
+            fi
+            running_at="$(printf '%s\n' "$timeline" | tail -1)"
+            if [ -z "$running_at" ]; then
+              echo "review lease has no timeline event; preserving it and queuing"
+              queue_pending
+            fi
+            if ! running_ts="$(date -d "$running_at" +%s 2>/dev/null)"; then
+              echo "cannot parse review lease time; preserving it and queuing"
+              queue_pending
+            fi
+            if [ $(( $(date +%s) - running_ts )) -lt "$LEASE_TTL_SECONDS" ]; then
+              queue_pending
+            fi
+
+            echo "clearing stale review lease"
+            remove_label "$RUNNING_LABEL"
+            delete_lock
+          else
+            lock_present=0
+            lock_error=""
+            for attempt in 1 2 3; do
+              if lock_error="$(gh api "repos/$REPO/labels/$LOCK_LABEL" 2>&1 >/dev/null)"; then
+                lock_present=1
+                lock_error=""
+                break
+              fi
+              case "$lock_error" in
+                *"HTTP 404"*|*"Not Found"*) lock_error=""; break ;;
+              esac
+              sleep 2
+            done
+            if [ -n "$lock_error" ]; then
+              echo "cannot inspect the review lock: $lock_error" >&2
+              exit 1
+            fi
+            if [ "$lock_present" -eq 1 ]; then
+              # claim creates the atomic lock before adding the visible running
+              # label; wait out that window before clearing an orphaned lock.
+              sleep "$CLAIM_GRACE_SECONDS"
+              refresh_labels
+              if has_label "$RUNNING_LABEL"; then
+                queue_pending
+              fi
+              echo "clearing orphaned review lock"
+              delete_lock
+              # The pre-delete check already confirmed no running lease; a
+              # failed post-delete read must not drop this dispatch.
+              refresh_labels || true
+              if has_label "$RUNNING_LABEL"; then
+                queue_pending
+              fi
+            fi
+          fi
+
+          # Hub listens only for label_added. Remove/re-add the request so an
+          # idle PR always emits exactly one dispatch signal. A newer run
+          # replaces this one via cancel-in-progress; if this run is killed in
+          # the remove/add gap, the surviving run performs its own dispatch.
+          remove_label "$PENDING_LABEL"
+          remove_label "$REVIEW_LABEL"
+          add_label "$REVIEW_LABEL"
+          echo "dispatched $REVIEW_LABEL"
